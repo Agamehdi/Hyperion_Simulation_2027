@@ -19,7 +19,7 @@ def render():
 2. **⚙️ Setup** – choose **Well level** or **Reservoir level**, then set dates, volumes, wells, decline (or plateau) and injection.
 3. *(optional)* **🧪 PVT** and **📈 Rel Perm** – pick the fluid preset and correlations, check the curves.
    Switch on **Setup → Modules → Use PVT & RelPerm in the prediction** to let them drive water cut, GOR and pressure.
-4. Press **▶ Run simulation**. The badge under the button turns green when results match the inputs.
+4. Press **▶ Run simulation**. **↺ Reset parameters** (under the Run button) puts every input back to its default. The badge under the button turns green when results match the inputs.
 5. Read **📊 Overview**, then dig into **🛢️ Production**, **🏗️ Wells**, **💧 Injection & VRR**, **🌊 Fluids**, **🎲 Uncertainty** and **💰 Economics**.
 6. **⚖️ Material Balance** checks the in-place volume against pressure history and forecasts pressure.
 7. **📤 Export** – CSV tables, everything as .zip, and the project file (.json) to reopen later.
@@ -33,7 +33,10 @@ def render():
 * **P90** = low case (90 % chance to exceed) = 10th percentile; **P10** = high case.
 * Rates: oil Mstb/d, gas MMscf/d, water Mstb/d. Volumes: MMSTB, Bcf, MMbbl.
 * Economics: MM$, yearly cash flow, index 0 = up-front CAPEX.
-* Inputs marked with a range are sampled per scenario (Uniform / Triangular / Normal – see *Probability distributions*).
+* Inputs marked with a range are sampled per scenario. *Setup → Monte Carlo → Probability distributions* offers Uniform,
+  Triangular (mid / low / high mode), Normal, Lognormal, PERT (mid / low / high mode), Log-uniform, Beta(2,2),
+  Discrete L/M/H and Fixed, with a shape preview.
+* Project dates can run from 1950 to 2100.
 """)
     with c2.container(border=True):
         st.markdown("#### 🧭 What each tab does")
@@ -66,6 +69,10 @@ produced, then an Arps **decline** whose initial decline is sized so the remaini
         _eq(r"EUR = RF\times \text{in-place},\qquad D_i=\frac{q_{plateau}}{(1-b)\,(EUR-N_{p,plateau})}")
         st.markdown("Wells still define timing (Gantt) and cost (economics). Use it for screening, concept selection and "
                     "when well-by-well data are not available yet.")
+        st.markdown("""**Multiple reservoirs** – tick *Multiple reservoirs* and fill one row per reservoir (e.g. Nahr Umr, Main Pay):
+in-place, plateau, RF ranges, ramp-up, plateau end, decline b and start year. *Run* = **All active together** (all reservoirs
+share the facility limit – when the sum is above it every reservoir is cut back pro rata) or **Only <name>** (standalone).
+🛢️ Production then shows each reservoir's P90/P50/P10 and a stacked P50 by reservoir.""")
 
     with st.expander("💧 Water injection models"):
         st.markdown("""
@@ -127,7 +134,11 @@ Every Monte Carlo run gets its own curve, so water cut, GOR and pressure come ou
 rising = aquifer or unaccounted energy.
 * **Drive indices** split the withdrawal into depletion, gas cap, compressibility, water influx and injection.
 * **Gas**: p/Z = (pi/Zi)(1 − Gp/G) – the straight line hits p/Z = 0 at G.
-* History CSV columns: `Time, Pressure, Np, Gp, Wp, Wi, Gi` (Np, Wp, Wi in MMstb; Gp, Gi in Bscf).""")
+* History CSV columns: `Time, Pressure, Np, Gp, Wp, Wi, Gi` (Np, Wp, Wi in MMstb; Gp, Gi in Bscf).
+* **🎯 Match** searches the in-place volume (optionally aquifer support and gas cap) that minimises the pressure RMSE of the
+  forward material balance. **✅ Use this material balance** copies the matched volume (± your uncertainty), Pi, aquifer and
+  gas cap to ⚙️ Setup and switches on PVT + RelPerm coupling – press ▶ Run to forecast with it.
+* Volume and aquifer trade off in a tank model (many pairs give the same pressure): fit both only with a long history.""")
 
     with st.expander("📄 File formats"):
         st.markdown("""

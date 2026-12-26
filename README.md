@@ -1,7 +1,7 @@
-# Hyperion v5.1 · Forecasting Studio
+# Hyperion v5.2 · Forecasting Studio
 
 Probabilistic (Monte Carlo) production forecasting for oil, gas and waterflood / gas-injection projects,
-with PVT, relative permeability and material balance built in. v3, v4 and v5 project files still open.
+with PVT, relative permeability and material balance built in. v3, v4, v5 and v5.1 project files still open. v5.2 adds MB history match, multiple reservoirs, 13 distributions and a reset button.
 
 ## Run it
 ```bash

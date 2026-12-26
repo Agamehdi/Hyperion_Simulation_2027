@@ -1,5 +1,5 @@
 """
-HYPERION v5.1 - Probabilistic production forecasting studio.
+HYPERION v5.2 - Probabilistic production forecasting studio.
 Run:  streamlit run app.py
 """
 from __future__ import annotations
@@ -72,15 +72,26 @@ DEFAULTS = {
     "forecast_level": "Well level",
     "res_plateau_oil": (40.0, 80.0), "res_plateau_gas": (50.0, 90.0), "res_rf_oil": (0.25, 0.40), "res_rf_gas": (0.60, 0.80),
     "res_ramp": (0.5, 1.5), "res_plfrac": (0.25, 0.45), "res_b": (0.0, 0.5),
+    "res_multi": False, "res_run": "All active together",
+    "res_table": [
+        {"name": "Nahr Umr", "active": True, "inplace_min": 300.0, "inplace_max": 600.0, "plateau_min": 20.0, "plateau_max": 40.0,
+         "rf_min": 0.20, "rf_max": 0.35, "ramp": 1.0, "plfrac": 0.35, "b": 0.3, "start": 0.0},
+        {"name": "Main Pay", "active": True, "inplace_min": 500.0, "inplace_max": 1000.0, "plateau_min": 40.0, "plateau_max": 70.0,
+         "rf_min": 0.25, "rf_max": 0.40, "ramp": 1.0, "plfrac": 0.40, "b": 0.3, "start": 1.0},
+    ],
     "couple_pvt": False, "cp_evol_range": (0.30, 0.60), "cp_aq_range": (0.0, 0.2), "cp_gascap_m": 0.0, "cp_max_water": 200.0,
     "dark_mode": False, "profile_style": "Classic (realizations)", "x_axis": "Years from start",
 }
 DEFAULTS.update(PV.PVT_DEFAULTS)
 DEFAULTS.update(RP.RP_DEFAULTS)
-DIST_PARAMS = [("initial_pressure", "Initial pressure"), ("stoiip", "STOIIP"), ("ogiip", "OGIIP"),
+DIST_PARAMS = [("initial_pressure", "Initial pressure"), ("stoiip", "STOIIP / reservoir in-place"), ("ogiip", "OGIIP"),
                ("initial_rate", "Initial rate"), ("incremental", "Incremental factor"), ("decline", "Decline"),
-               ("arpsb", "Arps b"), ("aquifer", "Aquifer strength"), ("wi_rate", "WI rate"), ("vow", "Value of water"),
-               ("ev", "Vertical sweep Ev"), ("muo", "Oil viscosity"), ("gi_rate", "GI rate"), ("vog", "Value of gas")]
+               ("arpsb", "Arps b"), ("drill", "Drilling duration per well"), ("aquifer", "Aquifer strength"),
+               ("wi_rate", "WI rate"), ("wi_life", "Water injector life"), ("vow", "Value of water"),
+               ("ev", "Vertical sweep Ev"), ("muo", "Oil viscosity"), ("gi_rate", "GI rate"), ("gi_life", "Gas injector life"),
+               ("vog", "Value of gas"), ("res_plateau", "Plateau rate"), ("res_rf", "Recovery factor (reservoir level)"),
+               ("res_ramp", "Ramp-up time"), ("res_plfrac", "Plateau end (× EUR)"), ("res_b", "Decline b after plateau"),
+               ("cp_evol", "Water-contacted share of STOIIP"), ("cp_aq", "Aquifer support (coupling)")]
 for _k, _ in DIST_PARAMS:
     DEFAULTS[f"dist_{_k}"] = "Uniform"
 # keys that do not change the simulation (live post-processing)
@@ -245,7 +256,7 @@ def schedule_editor(columns, keys, editor_key, box=st):
 # Sidebar: brand, project, field type, run
 # =============================================================================
 with st.sidebar:
-    st.markdown("<div class='brand'>HYPERION</div><div class='brand-sub'>Forecasting Studio · v5.1</div>",
+    st.markdown("<div class='brand'>HYPERION</div><div class='brand-sub'>Forecasting Studio · v5.2</div>",
                 unsafe_allow_html=True)
     st.write("")
     ss.project_name = st.text_input("Project name", value=ss.project_name, key="wx_project_name")
@@ -263,6 +274,15 @@ with st.sidebar:
     st.write("")
     run_clicked = st.button("▶  Run simulation", type="primary", width="stretch")
     status_box = st.container(height=34, border=False)   # fixed height: a changing status never moves the page
+    if st.button("↺  Reset parameters", width="stretch", key="wx_reset",
+                 help="Every input back to its default value. Project name, field type and appearance are kept."):
+        _keep = {k: CFG.get(k) for k in ("field_type", "dark_mode", "profile_style", "x_axis")}
+        _name, _r, _h = ss.project_name, ss.results, ss.results_hash
+        load_project({"project_name": _name, "parameters": _keep})
+        ss.results, ss.results_hash = _r, _h   # keep the last results on screen; the badge shows they are stale
+        ss.mb_match = None
+        st.toast("All parameters reset to defaults", icon="🔄")
+        st.rerun()
 
     st.markdown("---")
     with st.expander("🎨  Appearance", expanded=False):
@@ -353,8 +373,10 @@ with TABS["⚙️ Setup"]:
     with c1.container(border=True):
         ui.section("🗓️", "Timeline & facilities", "Project window, slots and plant limits")
         d1, d2 = st.columns(2)
-        sd = d1.date_input("Start date", E._to_date(CFG["project_start_date"]), key="wx_start")
-        ed = d2.date_input("End date", E._to_date(CFG["project_end_date"]), key="wx_end")
+        sd = d1.date_input("Start date", E._to_date(CFG["project_start_date"]), key="wx_start",
+                           min_value=date(1950, 1, 1), max_value=date(2100, 12, 31))
+        ed = d2.date_input("End date", E._to_date(CFG["project_end_date"]), key="wx_end",
+                           min_value=date(1950, 1, 2), max_value=date(2100, 12, 31))
         CFG["project_start_date"], CFG["project_end_date"] = sd.isoformat(), ed.isoformat()
         num("Max well slots", "max_slots", 10, 1000, 1)
         choice("When slots are full", "slot_strategy", SLOT_OPTIONS, horizontal=False,
@@ -385,16 +407,36 @@ with TABS["⚙️ Setup"]:
         choice("Input style", "input_mode", ["Slicers", "Manual entry"])
         chk("Diversify every well", "diversify_assumptions", help="Sample rate/decline/b per well instead of per scenario.")
         with st.popover("Probability distributions", width="stretch"):
-            st.caption("Default Uniform. Triangular: mode = mid. Normal: σ = range/6, clipped.")
-            show = {"initial_pressure", "initial_rate", "incremental", "decline", "arpsb"}
+            st.caption("Every range input is sampled per scenario with the distribution chosen here.")
+            show = {"initial_pressure"}
             show |= {"ogiip"} if IS_GAS else {"stoiip"}
+            if RES_LEVEL:
+                show |= {"res_plateau", "res_rf", "res_ramp", "res_plfrac", "res_b", "incremental"}
+            else:
+                show |= {"initial_rate", "incremental", "decline", "arpsb"}
+                if not IS_WI and not CFG.get("adjust_schedule"):
+                    show |= {"drill"}
             if IS_WI:
-                show |= {"aquifer", "wi_rate", "vow", "ev", "muo"}
+                show |= {"aquifer", "wi_rate", "wi_life", "vow", "ev", "muo"}
             if IS_GI:
-                show |= {"gi_rate", "vog"}
-            for k, lab in DIST_PARAMS:
-                if k in show:
-                    choice(lab, f"dist_{k}", E.DIST_OPTIONS)
+                show |= {"gi_rate", "gi_life", "vog"}
+            if cur("couple_pvt"):
+                show |= {"cp_evol"} if not IS_GAS else set()
+                show |= {"cp_aq"} if (IS_GAS or not IS_WI) else set()
+            labs = [(k, lab) for k, lab in DIST_PARAMS if k in show]
+            d1, d2 = st.columns(2)
+            for i_, (k, lab) in enumerate(labs):
+                choice(lab, f"dist_{k}", E.DIST_OPTIONS, radio=False, box=d1 if i_ % 2 == 0 else d2)
+            st.markdown("---")
+            pv1, pv2 = st.columns([1, 1.4])
+            pk = pv1.selectbox("Preview shape", E.DIST_OPTIONS, key="wx_dist_prev")
+            pv1.caption(E.DIST_HELP.get(pk, ""))
+            _rs = np.random.get_state()
+            np.random.seed(1)
+            smp = E.sample_range((1.0, 10.0), pk, size=20000)
+            np.random.set_state(_rs)
+            pv2.plotly_chart(C.histogram(smp, C.ACCENT, f"{pk} on a 1 – 10 range", "", height=230, bins=50),
+                             width="stretch", config={"staticPlot": True}, key="pc_dist_prev")
 
     c1, c2 = st.columns([1.5, 1], gap="medium")
     with c1.container(border=True):
@@ -424,6 +466,13 @@ with TABS["⚙️ Setup"]:
     with c2.container(border=True):
         if RES_LEVEL:
             ui.section("🏔️", "Reservoir-level profile", "Ramp-up → plateau → decline, sampled per scenario")
+            chk("Multiple reservoirs (e.g. Nahr Umr + Main Pay)", "res_multi",
+                help="Describe each reservoir in its own row; run them together through one facility or one at a time.")
+        if RES_LEVEL and CFG["res_multi"]:
+            st.caption("Reservoir inputs are in the 🏔️ Reservoirs table below. In-place volumes there replace the "
+                       "STOIIP / OGIIP range above.")
+            rng("Incremental factor", "incremental_factor", 0.0, 1.0, 0.01)
+        elif RES_LEVEL:
             if IS_GAS:
                 rng("Plateau gas rate (MMscf/d)", "res_plateau_gas", 1.0, 2000.0, 1.0)
                 rng("Gas recovery factor (EUR / OGIIP)", "res_rf_gas", 0.05, 0.95, 0.01)
@@ -467,6 +516,61 @@ with TABS["⚙️ Setup"]:
             figp = C.lines(tt, start_date, prev, "Type-curve envelope", UNIT_RATE, height=230)
             figp.update_layout(showlegend=False, margin=dict(t=40))
             st.plotly_chart(figp, width="stretch", config=PLOT_CFG, key="pc_tc")
+
+    if RES_LEVEL and CFG["res_multi"]:
+        with st.container(border=True):
+            ui.section("🏔️", "Reservoirs", "One row per reservoir · ranges are sampled per scenario · all share the facility limit")
+            u_in = "Bcf" if IS_GAS else "MMSTB"
+            u_q = UNIT_RATE
+            if "wd_res_table" not in ss or ss.get("res_table_base") is None:
+                rdf = pd.DataFrame(CFG.get("res_table") or DEFAULTS["res_table"])
+                for c_ in E.RES_COLS:
+                    if c_ not in rdf.columns:
+                        rdf[c_] = DEFAULTS["res_table"][0][c_]
+                ss.res_table_base = rdf[E.RES_COLS]   # stable editor input: edits live in the widget state
+            rdf = ss.res_table_base
+            ncfg = lambda lab, lo=0.0, hi=None, st_=None, fmt="%.2f": st.column_config.NumberColumn(lab, min_value=lo, max_value=hi, step=st_, format=fmt)
+            ed = st.data_editor(rdf, num_rows="dynamic", hide_index=True, width="stretch", key="wd_res_table",
+                                column_config={
+                                    "name": st.column_config.TextColumn("Reservoir", required=True),
+                                    "active": st.column_config.CheckboxColumn("Active", default=True),
+                                    "inplace_min": ncfg(f"In-place min ({u_in})", fmt="%.0f"), "inplace_max": ncfg(f"In-place max ({u_in})", fmt="%.0f"),
+                                    "plateau_min": ncfg(f"Plateau min ({u_q})", fmt="%.1f"), "plateau_max": ncfg(f"Plateau max ({u_q})", fmt="%.1f"),
+                                    "rf_min": ncfg("RF min", 0.0, 0.95, 0.01), "rf_max": ncfg("RF max", 0.0, 0.95, 0.01),
+                                    "ramp": ncfg("Ramp-up (yr)", 0.0, 20.0, 0.1, "%.1f"), "plfrac": ncfg("Plateau ends (× EUR)", 0.0, 0.95, 0.01),
+                                    "b": ncfg("Decline b", 0.0, 0.95, 0.01), "start": ncfg("Start (yr)", 0.0, 50.0, 0.25, "%.2f")})
+            ed = ed.dropna(subset=["name"])
+            for c_ in E.RES_COLS[2:]:
+                ed[c_] = pd.to_numeric(ed[c_], errors="coerce").fillna(DEFAULTS["res_table"][0][c_])
+            ed["active"] = ed["active"].fillna(True).astype(bool)
+            CFG["res_table"] = json.loads(ed.to_json(orient="records"))
+            act = [r["name"] for r in CFG["res_table"] if r.get("active") and str(r.get("name", "")).strip()]
+            opts = ["All active together"] + [f"Only {n}" for n in act]
+            r1, r2 = st.columns([1.4, 2])
+            with r1:
+                choice("Run", "res_run", opts, horizontal=False,
+                       help="Together: all active reservoirs share the facility (production cap applies to the sum). "
+                            "Only …: run one reservoir on its own (standalone).")
+                bad = [r["name"] for r in CFG["res_table"] if r["inplace_min"] > r["inplace_max"] or r["plateau_min"] > r["plateau_max"]
+                       or r["rf_min"] > r["rf_max"]]
+                if bad:
+                    st.error(f"min > max in: {', '.join(bad)}")
+                if not act:
+                    st.error("Tick at least one reservoir as Active.")
+            with r2:
+                rows_ = E.selected_reservoirs(CFG)
+                if rows_:
+                    tt = np.linspace(0, max((E._to_date(CFG["project_end_date"]) - E._to_date(CFG["project_start_date"])).days / 365.25, 1), 241)
+                    dtd = (tt[1] - tt[0]) * 365.25
+                    rl = [dict(q_pl=0.5 * (r["plateau_min"] + r["plateau_max"]) * CFG["production_uptime"],
+                               eur=0.25 * (r["rf_min"] + r["rf_max"]) * (r["inplace_min"] + r["inplace_max"]) * 1000.0,
+                               ramp=r["ramp"], plfrac=r["plfrac"], b=r["b"], start=r["start"]) for r in rows_]
+                    qr, _ = E.plateau_multi(tt, dtd, rl, CFG["maximum_rate"] * CFG["production_uptime"])
+                    xx = C.xvals(tt, start_date)
+                    figr = C.stacked_area(xx, {r["name"]: qr[k] for k, r in enumerate(rows_)}, "Mid-case preview by reservoir", u_q,
+                                          C.xtitle(), height=260,
+                                          line=("Facility limit", np.full(len(tt), CFG["maximum_rate"] * CFG["production_uptime"]), C.MUTED))
+                    st.plotly_chart(figr, width="stretch", config=PLOT_CFG, key="pc_res_multi")
 
     if IS_WI:
         c1, c2 = st.columns([1, 1.5], gap="medium")
@@ -747,6 +851,25 @@ else:
     # ------------------------------------------------------------------ PRODUCTION
     with TABS["🛢️ Production"]:
         tr = False if C.PROFILE_CLASSIC else st.toggle("Show individual scenarios", value=False, key="wx_pr_traces")
+        if RES.get("res_prod"):
+            with st.container(border=True):
+                rp_ = RES["res_prod"]
+                ui.section("🏔️", "By reservoir", f"{len(rp_)} reservoir(s) · " + str(RC.get("res_run", "All active together")))
+                k = st.columns(max(len(rp_), 1) + 1)
+                for k_i, (nm, arr) in enumerate(rp_.items()):
+                    cr = np.sum(arr, axis=1) * dt / 1000.0
+                    ui.kpi(k[k_i], f"{nm} · P50", fmt(np.median(cr)), UNIT_VOL, f"P90 <b>{fmt(np.percentile(cr, 10))}</b> · P10 <b>{fmt(np.percentile(cr, 90))}</b>",
+                           C.SERIES[k_i % len(C.SERIES)], small=True)
+                ui.kpi(k[-1], "Total · P50", fmt(p50c), UNIT_VOL, f"P90 <b>{fmt(p90c)}</b> · P10 <b>{fmt(p10c)}</b>", PCOL, small=True)
+                a, b = st.columns(2, gap="medium")
+                with a:
+                    plot(C.stacked_area(C.xvals(t, start_dt), {nm: np.median(arr, axis=0) for nm, arr in rp_.items()},
+                                        "P50 rate by reservoir (stacked)", UNIT_RATE, C.xtitle(),
+                                        line=("Facility limit", np.full(len(t), RC["maximum_rate"] * RC["production_uptime"]), C.MUTED)), "pr_res_stack")
+                with b:
+                    pick = st.selectbox("Reservoir", list(rp_), key="wx_res_pick", label_visibility="collapsed")
+                    plot(C.fan(t, rp_[pick], start_dt, PCOL, f"{pick} – {PROD_NAME} Production Profile", UNIT_RATE, annotate_peak=True,
+                               quantity=f"{PROD_NAME} Rate", height=380), "pr_res_fan")
         ntr = 120 if tr else 0
         a, b = st.columns(2, gap="medium")
         with a.container(border=True):
@@ -1370,6 +1493,11 @@ with TABS["🧪 PVT"]:
             choice("Dead-oil viscosity", "pvt_dead_visc", PV.DEAD_VISC, radio=False)
         choice("Z-factor", "pvt_z_corr", PV.Z_CORRS, radio=False)
         choice("Pseudo-critical properties", "pvt_pseudo", PV.PSEUDO, radio=False)
+        _others = ([c_ for c_ in PV.OIL_CORRS if c_ != CFG["pvt_oil_corr"]] if not IS_GAS else []) + \
+                  [z_ for z_ in PV.Z_CORRS if z_ != CFG["pvt_z_corr"]] + \
+                  ([d_ for d_ in PV.DEAD_VISC if d_ != CFG["pvt_dead_visc"]] if not IS_GAS else [])
+        PVT_SHOW = set(st.multiselect("Compare with other correlations (plots)", list(dict.fromkeys(_others)), default=[],
+                                      key="wx_pvt_cmp", help="Plots show only the active correlation unless you add others here."))
         with st.expander("Rock & water compressibility"):
             pnum("Formation compressibility cf (1/psi)", "pvt_cf", 0.0, 1e-4, 1e-7, fmt="%.2e")
             pnum("Water compressibility cw (1/psi)", "pvt_cw", 0.0, 1e-4, 1e-7, fmt="%.2e")
@@ -1389,7 +1517,8 @@ with TABS["🧪 PVT"]:
                 a, b = st.columns(2, gap="medium")
                 with a.container(border=True):
                     zc = PV.compare_z(pgrid, **{k_: PRM[k_] for k_ in ("temp", "sg_gas", "pseudo", "co2", "h2s", "n2")})
-                    plot(C.xy({m: (pgrid, z_) for m, z_ in zc.items()}, "Z-factor – all correlations", "Pressure (psia)", "Z",
+                    zc = {m: v for m, v in zc.items() if m == PRM["z_corr"] or m in PVT_SHOW}
+                    plot(C.xy({m: (pgrid, z_) for m, z_ in zc.items()}, "Z-factor", "Pressure (psia)", "Z",
                               widths={PRM["z_corr"]: 4}, vlines=[(PI_MID, "Pi", C.MUTED)]), "pvt_z")
                 with b.container(border=True):
                     plot(C.xy({"Bg (rcf/Mscf)": (pgrid, gt["bg_cf"] * 1000)}, "Gas formation volume factor", "Pressure (psia)", "rcf/Mscf",
@@ -1414,26 +1543,28 @@ with TABS["🧪 PVT"]:
                 ui.kpi(k[4], "Reservoir state", "Under-sat." if PI_MID > pb else "Saturated", "", f"Pi {PI_MID:,.0f} vs Pb {pb:,.0f}: {state}",
                        C.OIL if PI_MID > pb else C.GINJ, small=True)
                 cmp_ = PV.compare_oil(pgrid, **PRM)
+                cmp_ = {c_: v for c_, v in cmp_.items() if c_ == PRM["oil_corr"] or c_ in PVT_SHOW}
                 wid = {PRM["oil_corr"]: 4.2}
                 vl = [(PI_MID, "Pi", C.MUTED)]
                 a, b = st.columns(2, gap="medium")
                 with a.container(border=True):
-                    plot(C.xy({f"{c_} (Pb {v['pb']:,.0f})": (pgrid, v["rs"]) for c_, v in cmp_.items()}, "Solution GOR Rs – all correlations",
+                    plot(C.xy({f"{c_} (Pb {v['pb']:,.0f})": (pgrid, v["rs"]) for c_, v in cmp_.items()}, "Solution GOR Rs",
                               "Pressure (psia)", "scf/stb", widths={f"{PRM['oil_corr']} (Pb {cmp_[PRM['oil_corr']]['pb']:,.0f})": 4.2}, vlines=vl), "pvt_rs")
                 with b.container(border=True):
-                    plot(C.xy({c_: (pgrid, v["bo"]) for c_, v in cmp_.items()}, "Oil FVF Bo – all correlations", "Pressure (psia)", "rb/stb",
+                    plot(C.xy({c_: (pgrid, v["bo"]) for c_, v in cmp_.items()}, "Oil FVF Bo", "Pressure (psia)", "rb/stb",
                               widths=wid, vlines=vl), "pvt_bo")
                 a, b = st.columns(2, gap="medium")
                 with a.container(border=True):
                     mus = {}
-                    for dv in PV.DEAD_VISC:
+                    for dv in [d_ for d_ in PV.DEAD_VISC if d_ == PRM["dead_visc"] or d_ in PVT_SHOW]:
                         tt_ = PV.oil_table(pgrid, **{**PRM, "dead_visc": dv})
-                        mus[f"{dv} dead-oil basis"] = (pgrid, tt_["muo"])
+                        mus[f"{dv} dead-oil basis" if len(PVT_SHOW) else "μo"] = (pgrid, tt_["muo"])
                     plot(C.xy(mus, "Oil viscosity μo", "Pressure (psia)", "cp", subtitle="Beggs-Robinson live oil, Vasquez-Beggs above Pb",
                               widths={f"{PRM['dead_visc']} dead-oil basis": 4.2}, vlines=[(pb, "Pb", C.GAS)]), "pvt_muo")
                 with b.container(border=True):
                     zc = PV.compare_z(pgrid, **{k_: PRM[k_] for k_ in ("temp", "sg_gas", "pseudo", "co2", "h2s", "n2")})
-                    plot(C.xy({m: (pgrid, z_) for m, z_ in zc.items()}, "Gas Z-factor – all correlations", "Pressure (psia)", "Z",
+                    zc = {m: v for m, v in zc.items() if m == PRM["z_corr"] or m in PVT_SHOW}
+                    plot(C.xy({m: (pgrid, z_) for m, z_ in zc.items()}, "Gas Z-factor", "Pressure (psia)", "Z",
                               widths={PRM["z_corr"]: 4.2}), "pvt_z")
                 a, b = st.columns(2, gap="medium")
                 with a.container(border=True):
@@ -1658,6 +1789,91 @@ with TABS["⚖️ Material Balance"]:
                                                "F/Et": h["campbell"]}).style.format(precision=4), hide_index=True, width="stretch")
             except (KeyError, ValueError) as exc:
                 st.error(f"Could not run material balance – check the columns: {exc}")
+        # history match + hand-over to the forecast
+        if hist is not None and len(hist) >= 3 and "Pressure" in hist.columns:
+            with st.container(border=True):
+                ui.section("🎯", "History match", "Fit the in-place volume so the material balance reproduces the measured pressure")
+                h1, h2, h3, h4 = st.columns([1.1, 1.1, 1.1, 1])
+                guess = float(np.mean(CFG["ogiip_range" if IS_GAS else "stoiip_range"]))
+                rng_mult = h1.select_slider("Search range (× input mid)", [2, 3, 5, 10, 20], value=5, key="wx_mb_rng",
+                                            help="The volume is searched between mid / x and mid × x.")
+                aq_fix = h2.number_input("Aquifer support (share of voidage)", 0.0, 0.9, 0.0, 0.01, key="wx_mb_aq",
+                                         help="Held fixed unless 'Also fit aquifer' is ticked.")
+                fit_aq = h3.checkbox("Also fit aquifer", value=False, key="wx_mb_fitaq",
+                                     help="Volume and aquifer trade off in a tank model: many pairs give the same pressure. "
+                                          "Fit both only with a long history or an independent volume estimate.")
+                fit_m = (not IS_GAS) and h3.checkbox("Also fit gas cap m", value=False, key="wx_mb_fitm")
+                if h4.button("🎯 Match", type="primary", width="stretch", key="wx_mb_match"):
+                    hh = hist.sort_values("Time") if "Time" in hist.columns else hist
+                    with st.spinner("Matching…"):
+                        if IS_GAS:
+                            r_ = E.MB.match_gas(hh, lk_mb, pi_mb, (guess / rng_mult, guess * rng_mult), fit_aq=fit_aq)
+                            if not fit_aq:
+                                # fixed aquifer: rerun the volume-only grid with that support
+                                gg = np.geomspace(guess / rng_mult, guess * rng_mult, 400)
+                                P_ = E.MB.forward_gas(gg, np.tile(hh["Gp"].to_numpy(float), (len(gg), 1)), np.full(len(gg), pi_mb),
+                                                      lk_mb, np.full(len(gg), aq_fix))
+                                e_ = np.sqrt(np.mean((P_ - hh["Pressure"].to_numpy(float)[None, :]) ** 2, axis=1))
+                                j_ = int(np.argmin(e_))
+                                r_ = dict(N=float(gg[j_]), aq=aq_fix, m=0.0, rmse=float(e_[j_]), p_fit=P_[j_], p_obs=hh["Pressure"].to_numpy(float))
+                        else:
+                            rp_ = RP.params_from_cfg(CFG)
+                            if fit_aq:
+                                r_ = E.MB.match_oil(hh, lk_mb, pi_mb, rp_, m=m_mb, cf=CFG["pvt_cf"], cw=CFG["pvt_cw"],
+                                                    n_bounds=(guess / rng_mult, guess * rng_mult), fit_aq=True, fit_m=fit_m)
+                            else:
+                                r_ = E.MB.match_oil(hh, lk_mb, pi_mb, rp_, m=m_mb, cf=CFG["pvt_cf"], cw=CFG["pvt_cw"],
+                                                    n_bounds=(guess / rng_mult, guess * rng_mult), fit_aq=False, fit_m=fit_m,
+                                                    aq_max=0.0)
+                                if aq_fix > 0:   # rerun the grid with the fixed aquifer support
+                                    nn = np.geomspace(guess / rng_mult, guess * rng_mult, 300)
+                                    k_ = len(nn)
+                                    tile = lambda c: np.tile(E.MB._col(hh, c, hh["Pressure"].to_numpy(float)), (k_, 1))
+                                    out_ = E.MB.forward_oil(nn, tile("Np"), tile("Wp"), tile("Wi"), tile("Gi") * 1000.0, np.full(k_, pi_mb),
+                                                            lk_mb, rp_, aq=np.full(k_, aq_fix), m=r_["m"], cf=CFG["pvt_cf"], cw=CFG["pvt_cw"])
+                                    e_ = np.sqrt(np.mean((out_["pressure"] - hh["Pressure"].to_numpy(float)[None, :]) ** 2, axis=1))
+                                    j_ = int(np.argmin(e_))
+                                    r_.update(N=float(nn[j_]), aq=aq_fix, rmse=float(e_[j_]), p_fit=out_["pressure"][j_])
+                        r_["t"] = hh["Time"].to_numpy(float) if "Time" in hh.columns else np.arange(len(hh), dtype=float)
+                        r_["pi"], r_["gas"], r_["guess"], r_["range"] = float(pi_mb), IS_GAS, guess, rng_mult
+                        ss.mb_match = r_
+                mm = ss.get("mb_match")
+                if mm and mm.get("gas") == IS_GAS:
+                    unit_ = "Bcf" if IS_GAS else "MMSTB"
+                    edge = mm["N"] <= mm["guess"] / mm["range"] * 1.02 or mm["N"] >= mm["guess"] * mm["range"] * 0.98
+                    k = st.columns(4)
+                    ui.kpi(k[0], "Matched " + ("OGIIP" if IS_GAS else "STOIIP"), fmt(mm["N"]), unit_, "", C.OIL if not IS_GAS else C.GAS, small=True)
+                    ui.kpi(k[1], "Aquifer support", f"{mm['aq']:.0%}", "", "of voidage", C.WATER, small=True)
+                    ui.kpi(k[2], "Gas-cap ratio m", f"{mm['m']:.2f}", "", "", C.GINJ, small=True)
+                    ui.kpi(k[3], "Pressure RMSE", f"{mm['rmse']:,.1f}", "psi", f"{mm['rmse'] / max(np.mean(mm['p_obs']), 1) * 100:.2f}% of mean", C.P10C, small=True)
+                    if edge:
+                        st.warning("The match sits at the edge of the search range – widen the range and match again.")
+                    plot(C.xy({"Measured": (mm["t"], mm["p_obs"]), "Matched model": (mm["t"], mm["p_fit"])}, "Matched pressure",
+                              "Time (years)", "psia", modes={"Measured": "markers"}, colors={"Measured": C.P90C, "Matched model": C.P50C},
+                              height=340), "mb_match_plot")
+                    u1, u2 = st.columns([1.2, 1])
+                    unc = u1.slider("Uncertainty to carry into the forecast (± %)", 0, 50, 10, 1, key="wx_mb_unc")
+                    u1.caption(f"Forecast will use {'OGIIP' if IS_GAS else 'STOIIP'} {mm['N'] * (1 - unc / 100):,.0f} – {mm['N'] * (1 + unc / 100):,.0f} {unit_}, "
+                               f"Pi {mm['pi']:,.0f} psia ±2 %, aquifer {mm['aq']:.0%} ± 5 pts"
+                               + ("" if IS_GAS else f", gas cap m {mm['m']:.2f}") + ", and switches on PVT + RelPerm coupling.")
+                    if u2.button("✅ Use this material balance", type="primary", width="stretch", key="wx_mb_use"):
+                        new = {("ogiip_range" if IS_GAS else "stoiip_range"): (round(mm["N"] * (1 - unc / 100), 1), round(mm["N"] * (1 + unc / 100), 1)),
+                               "initial_pressure_range": (round(mm["pi"] * 0.98), round(mm["pi"] * 1.02)),
+                               "cp_aq_range": (round(max(mm["aq"] - 0.05, 0.0), 3), round(min(mm["aq"] + 0.05, 0.9), 3)),
+                               "couple_pvt": True}
+                        if not IS_GAS:
+                            new["cp_gascap_m"] = round(mm["m"], 3)
+                        if IS_WI:
+                            new["aquifer_strength_range"] = new["cp_aq_range"]
+                        for k_, v_ in new.items():
+                            CFG[k_] = v_
+                            for kk in list(ss.keys()):
+                                if str(kk).startswith(("ws_", "wn_", "wr_", "wc_", "we_")) and k_ in str(kk):
+                                    del ss[kk]
+                        ss.mb_applied = True
+                        st.rerun()
+                    if ss.pop("mb_applied", False):
+                        st.success("Copied to ⚙️ Setup (volumes, pressure, aquifer, coupling). Press ▶ Run simulation to forecast with it.")
         # forecast pressure
         if RES is not None:
             with st.container(border=True):

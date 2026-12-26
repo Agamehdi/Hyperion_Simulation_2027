@@ -18,12 +18,32 @@ from . import pvt as PV
 from . import relperm as RP
 
 FIELD_TYPES = ["Oil Field", "Gas Field", "Oil Field with WI", "Oil Field with WI & GI"]
-DIST_OPTIONS = ["Uniform", "Triangular", "Normal"]
 LEVELS = ["Well level", "Reservoir level"]
 
 
 def is_reservoir_level(cfg):
     return str(cfg.get("forecast_level", "Well level")).startswith("Reservoir")
+
+
+RES_COLS = ["name", "active", "inplace_min", "inplace_max", "plateau_min", "plateau_max", "rf_min", "rf_max",
+            "ramp", "plfrac", "b", "start"]
+
+
+def selected_reservoirs(cfg):
+    """Rows of the multi-reservoir table that this run uses ([] = single-reservoir inputs)."""
+    if not cfg.get("res_multi"):
+        return []
+    rows = [dict(r) for r in (cfg.get("res_table") or []) if r.get("active") and str(r.get("name", "")).strip()]
+    run = str(cfg.get("res_run", "All active together"))
+    if run.startswith("Only "):
+        rows = [r for r in rows if str(r["name"]) == run[5:]]
+    out = []
+    for r in rows:
+        try:
+            out.append({k: (str(r[k]) if k == "name" else bool(r[k]) if k == "active" else float(r[k])) for k in RES_COLS})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def is_coupled(cfg):
@@ -33,19 +53,67 @@ def is_coupled(cfg):
 # ----------------------------------------------------------------------------
 # Sampling
 # ----------------------------------------------------------------------------
+DIST_OPTIONS = ["Uniform", "Triangular", "Triangular (low mode)", "Triangular (high mode)", "Normal", "Lognormal",
+                "PERT", "PERT (low mode)", "PERT (high mode)", "Log-uniform", "Beta (2,2)", "Discrete L/M/H (25/50/25)",
+                "Fixed (mid value)"]
+DIST_HELP = {
+    "Uniform": "Every value between min and max equally likely.",
+    "Triangular": "Mode in the middle of the range.",
+    "Triangular (low mode)": "Most likely value at 25 % of the range – skewed to the low side.",
+    "Triangular (high mode)": "Most likely value at 75 % of the range – skewed to the high side.",
+    "Normal": "Mean at mid-range, σ = range / 6, truncated at min / max.",
+    "Lognormal": "Min / max are the 1st / 99th percentiles (right-skewed), truncated. Needs min > 0.",
+    "PERT": "Smooth Beta-PERT, mode at mid-range – less weight in the tails than triangular.",
+    "PERT (low mode)": "Beta-PERT with mode at 25 % of the range.",
+    "PERT (high mode)": "Beta-PERT with mode at 75 % of the range.",
+    "Log-uniform": "Uniform in log space – for ranges spanning orders of magnitude. Needs min > 0.",
+    "Beta (2,2)": "Symmetric bell on [min, max] with no tails outside.",
+    "Discrete L/M/H (25/50/25)": "Only three values: min, mid, max with 25 / 50 / 25 % probability.",
+    "Fixed (mid value)": "No uncertainty: always the mid-point.",
+}
+
+
+def _pert(low, mode, high, size):
+    a = 1.0 + 4.0 * (mode - low) / (high - low)
+    b = 1.0 + 4.0 * (high - mode) / (high - low)
+    return low + np.random.beta(a, b, size=size) * (high - low)
+
+
 def sample_range(rng, dist="Uniform", size=None):
-    """Sample in [low, high]. Uniform / Triangular (mode = mid) / Normal (sigma = range/6, clipped)."""
+    """Sample in [low, high] with the chosen distribution (see DIST_OPTIONS)."""
     low, high = float(rng[0]), float(rng[1])
     if high < low:
         low, high = high, low
+    mid = (low + high) / 2.0
+    if high == low or dist == "Fixed (mid value)":
+        return np.full(size, mid) if size else mid
+    span = high - low
     if dist == "Triangular":
-        if high == low:
-            return np.full(size, low) if size else low
-        return np.random.triangular(low, (low + high) / 2.0, high, size=size)
+        return np.random.triangular(low, mid, high, size=size)
+    if dist == "Triangular (low mode)":
+        return np.random.triangular(low, low + 0.25 * span, high, size=size)
+    if dist == "Triangular (high mode)":
+        return np.random.triangular(low, low + 0.75 * span, high, size=size)
     if dist == "Normal":
-        mu = (low + high) / 2.0
-        sigma = max((high - low) / 6.0, 1e-9)
-        return np.clip(np.random.normal(mu, sigma, size=size), low, high)
+        return np.clip(np.random.normal(mid, max(span / 6.0, 1e-9), size=size), low, high)
+    if dist == "Lognormal" and low > 0:
+        mu = 0.5 * (np.log(low) + np.log(high))
+        sg = (np.log(high) - np.log(low)) / (2 * 2.326)
+        return np.clip(np.random.lognormal(mu, max(sg, 1e-9), size=size), low, high)
+    if dist == "PERT":
+        return _pert(low, mid, high, size)
+    if dist == "PERT (low mode)":
+        return _pert(low, low + 0.25 * span, high, size)
+    if dist == "PERT (high mode)":
+        return _pert(low, low + 0.75 * span, high, size)
+    if dist == "Log-uniform" and low > 0:
+        return np.exp(np.random.uniform(np.log(low), np.log(high), size=size))
+    if dist == "Beta (2,2)":
+        return low + np.random.beta(2.0, 2.0, size=size) * span
+    if dist == "Discrete L/M/H (25/50/25)":
+        return np.random.choice([low, mid, high], size=size, p=[0.25, 0.5, 0.25])
+    if dist in ("Lognormal", "Log-uniform"):          # min <= 0: fall back to a sensible shape
+        return np.clip(np.random.normal(mid, max(span / 6.0, 1e-9), size=size), low, high)
     return np.random.uniform(low, high, size=size)
 
 
@@ -405,7 +473,7 @@ def sim_primary(ctx, scenario, max_slots, diversify, degradation, max_rate):
         elif j == 0:
             off = 0.0
         else:
-            current_offset += np.random.uniform(*scenario["drilling_duration"]) / 365.25
+            current_offset += sample_range(scenario["drilling_duration"], ctx.dist("drill")) / 365.25
             off = current_offset
         prod = arps_decline(t - off, rate, di, b) * ctx.uptime
         prod[t < off] = 0
@@ -467,8 +535,8 @@ def sim_injection(ctx, scenario, max_slots, diversify, degradation, max_rate, ma
     w_rate = sample_range(scenario["water_injection_rate"], ctx.dist("wi_rate"))
     g_rate = sample_range(scenario["gas_injection_rate"], ctx.dist("gi_rate")) if n_g else 0.0
     aquifer = sample_range(scenario["aquifer_strength"], ctx.dist("aquifer"))
-    w_life = np.random.uniform(*scenario["water_injection_life"])
-    g_life = np.random.uniform(*scenario["gas_injection_life"]) if n_g else 0.0
+    w_life = sample_range(scenario["water_injection_life"], ctx.dist("wi_life"))
+    g_life = sample_range(scenario["gas_injection_life"], ctx.dist("gi_life")) if n_g else 0.0
     vow = sample_range(scenario["value_of_water"], ctx.dist("vow"))
     vog = sample_range(scenario["value_of_gas"], ctx.dist("vog")) if n_g else 0.0
     if not diversify:
@@ -500,7 +568,7 @@ def sim_injection(ctx, scenario, max_slots, diversify, degradation, max_rate, ma
             w_rate = sample_range(scenario["water_injection_rate"], ctx.dist("wi_rate"))
         elif j > 0:
             w_rate *= degradation
-        w_life = np.random.uniform(*scenario["water_injection_life"])
+        w_life = sample_range(scenario["water_injection_life"], ctx.dist("wi_life"))
         off = wi_starts[j] if j < len(wi_starts) else t[-1]
         inj = np.full_like(t, w_rate)
         inj[t < off] = 0
@@ -512,7 +580,7 @@ def sim_injection(ctx, scenario, max_slots, diversify, degradation, max_rate, ma
             g_rate = sample_range(scenario["gas_injection_rate"], ctx.dist("gi_rate"))
         elif j > 0:
             g_rate *= degradation
-        g_life = np.random.uniform(*scenario["gas_injection_life"])
+        g_life = sample_range(scenario["gas_injection_life"], ctx.dist("gi_life"))
         off = gi_starts[j] if j < len(gi_starts) else t[-1]
         inj = np.full_like(t, g_rate)
         inj[t < off] = 0
@@ -663,14 +731,69 @@ def plateau_profile(t, dt_days, q_plateau, ramp_yr, plateau_frac, eur_k, b):
     return q, di * 365.25
 
 
+def plateau_multi(t, dt_days, res_list, cap):
+    """Several reservoirs through one facility. Each reservoir follows ramp-up -> plateau -> decline from its own
+    start; when the sum exceeds the facility cap every reservoir is cut back pro rata (volumes are booked after the cut)."""
+    R = len(res_list)
+    q = np.zeros((R, len(t)))
+    cum = np.zeros(R)
+    phase = np.zeros(R, dtype=int)
+    t_dec = np.zeros(R)
+    di = np.zeros(R)
+    for i, ti in enumerate(t):
+        pot = np.zeros(R)
+        for r, rs in enumerate(res_list):
+            tl = ti - rs["start"]
+            if tl < 0 or cum[r] >= rs["eur"] or rs["q_pl"] <= 0:
+                continue
+            b = float(np.clip(rs["b"], 0.0, 0.95))
+            if phase[r] == 0:
+                qi = rs["q_pl"] * min(1.0, tl / rs["ramp"]) if rs["ramp"] > 1e-6 else rs["q_pl"]
+                if tl >= rs["ramp"]:
+                    phase[r] = 1
+            if phase[r] == 1:
+                qi = rs["q_pl"]
+                if cum[r] >= rs["plfrac"] * rs["eur"]:
+                    phase[r], t_dec[r] = 2, tl
+                    di[r] = rs["q_pl"] / ((1.0 - b) * max(rs["eur"] - cum[r], 1e-6))
+            if phase[r] == 2:
+                tau = (tl - t_dec[r]) * 365.25
+                qi = rs["q_pl"] * np.exp(-di[r] * tau) if b < 1e-6 else rs["q_pl"] / (1.0 + b * di[r] * tau) ** (1.0 / b)
+            pot[r] = min(qi, max(rs["eur"] - cum[r], 0.0) / dt_days)
+        tot = pot.sum()
+        if tot > cap > 0:
+            pot *= cap / tot
+        q[:, i] = pot
+        cum += pot * dt_days
+    return q, di * 365.25
+
+
 def sim_reservoir(ctx, sc, max_slots, diversify, degradation, max_rate, max_wi=None, max_gi=None):
     """Reservoir-level forecast. Wells only carry timing and cost; the field profile is a plateau-decline."""
     t, cfg, dt = ctx.t, ctx.cfg, ctx.dt_days
-    q_pl = min(sc["res_plateau"], max_rate) * ctx.uptime
-    eur_k = sc["res_rf"] * sc["stoiip"] * 1000.0
-    if sc.get("recoverable_k") is not None:
-        eur_k = min(eur_k, sc["recoverable_k"])
-    field, di_yr = plateau_profile(t, dt, q_pl, sc["res_ramp"], sc["res_plfrac"], eur_k, sc["res_b"])
+    res_profiles = None
+    if sc.get("res_list"):
+        rl = []
+        for r in sc["res_list"]:
+            eur_r = r["rf"] * r["inplace"] * 1000.0
+            if r.get("rec_k") is not None:
+                eur_r = min(eur_r, r["rec_k"])
+            rl.append(dict(q_pl=min(r["plateau"], max_rate) * ctx.uptime, eur=eur_r, ramp=r["ramp"], plfrac=r["plfrac"],
+                           b=r["b"], start=r["start"]))
+        qr, dis = plateau_multi(t, dt, rl, max_rate * ctx.uptime)
+        field = qr.sum(axis=0)
+        res_profiles = {r["name"]: qr[k] for k, r in enumerate(sc["res_list"])}
+        q_pl = float(sum(r_["q_pl"] for r_ in rl))
+        eur_k = float(sum(r_["eur"] for r_ in rl))
+        di_yr = float(np.mean(dis)) if len(dis) else 0.0
+        sc_b = float(np.mean([r["b"] for r in sc["res_list"]]))
+    else:
+        q_pl = min(sc["res_plateau"], max_rate) * ctx.uptime
+        eur_k = sc["res_rf"] * sc["stoiip"] * 1000.0
+        if sc.get("recoverable_k") is not None:
+            eur_k = min(eur_k, sc["recoverable_k"])
+        field, di_yr = plateau_profile(t, dt, q_pl, sc["res_ramp"], sc["res_plfrac"], eur_k, sc["res_b"])
+        sc_b = sc["res_b"]
     # producers (timing only)
     if "num_producers" in sc:
         starts = list(sc.get("producer_start_times") or [0.0])
@@ -680,7 +803,7 @@ def sim_reservoir(ctx, sc, max_slots, diversify, degradation, max_rate, max_wi=N
         starts, off = [], 0.0
         for j in range(sc["num_wells"]):
             if j > 0:
-                off += np.random.uniform(*sc["drilling_duration"]) / 365.25
+                off += sample_range(sc["drilling_duration"], ctx.dist("drill")) / 365.25
             starts.append(off)
     starts = starts[:max(int(max_slots), 1)]
     online = np.array([(t >= s0) for s0 in starts], dtype=float) if starts else np.ones((1, len(t)))
@@ -689,7 +812,7 @@ def sim_reservoir(ctx, sc, max_slots, diversify, degradation, max_rate, max_wi=N
     share = np.where(n_on > 0, 1.0 / np.maximum(n_on, 1), 0.0)
     well_prod = [field * online[j] * share for j in range(len(online))]
     sched = [{"well": f"P{j+1}", "start": float(s0), "end": float(t[-1]), "rate": float(q_pl / max(len(starts), 1)),
-              "di": float(di_yr), "b": float(sc["res_b"])} for j, s0 in enumerate(starts)]
+              "di": float(di_yr), "b": float(sc_b)} for j, s0 in enumerate(starts)]
     W, G = [], []
     aquifer = 0.0
     if "num_water_injectors" in sc:
@@ -698,12 +821,12 @@ def sim_reservoir(ctx, sc, max_slots, diversify, degradation, max_rate, max_wi=N
         bg = float(sc.get("bg_inj", 0.0))
         for j, s0 in enumerate(sc.get("water_injector_start_times") or []):
             r = sample_range(sc["water_injection_rate"], ctx.dist("wi_rate"))
-            life = np.random.uniform(*sc["water_injection_life"])
+            life = sample_range(sc["water_injection_life"], ctx.dist("wi_life"))
             W.append(np.where((t >= s0) & (t <= s0 + life), r, 0.0))
             sched.append({"well": f"WI{j+1}", "start": float(s0), "end": float(s0 + life), "rate": float(r)})
         for j, s0 in enumerate(sc.get("gas_injector_start_times") or [] if sc.get("num_gas_injectors") else []):
             r = sample_range(sc["gas_injection_rate"], ctx.dist("gi_rate"))
-            life = np.random.uniform(*sc["gas_injection_life"])
+            life = sample_range(sc["gas_injection_life"], ctx.dist("gi_life"))
             G.append(np.where((t >= s0) & (t <= s0 + life), r, 0.0))
             sched.append({"well": f"GI{j+1}", "start": float(s0), "end": float(s0 + life), "rate": float(r)})
         if G:
@@ -722,11 +845,12 @@ def sim_reservoir(ctx, sc, max_slots, diversify, degradation, max_rate, max_wi=N
                 target = np.minimum(target, max_wi)
             s_ = np.where(wt > 0, target / np.maximum(wt, 1e-12), 0.0)
             W = [w * s_ for w in W]
-    capped = float(np.mean(field >= max_rate * ctx.uptime * 0.999)) if sc["res_plateau"] > max_rate else 0.0
+    capped = float(np.mean(field >= max_rate * ctx.uptime * 0.999))
     z = np.zeros(len(t))
     extras = {"water_production": z.copy(), "effective_injection_rb": z.copy(), "incremental_wf_oil": z.copy(),
               "aquifer_support": aquifer, "breakthrough_time": None, "mobility_ratio": None, "ea_bt": None,
-              "completeness": None, "rate_capped_frac": capped, "plateau_rate": q_pl, "eur": eur_k / 1000.0}
+              "completeness": None, "rate_capped_frac": capped, "plateau_rate": q_pl, "eur": eur_k / 1000.0,
+              "res_profiles": res_profiles}
     return dict(oil=field, schedule=sched, well_prod=well_prod, wi=W, gi=G, extras=extras)
 
 
@@ -742,6 +866,7 @@ def build_scenarios(cfg, t, years):
     n = int(cfg["simulation_number"])
     wf_base = wf_base_cfg(cfg) if is_pattern_model(cfg) else None
     res_level = is_reservoir_level(cfg)
+    res_rows = selected_reservoirs(cfg) if res_level else []
     coupled = is_coupled(cfg)
     bg_inj = 0.0
     if res_level and ft == "Oil Field with WI & GI":
@@ -785,17 +910,33 @@ def build_scenarios(cfg, t, years):
             sc["stoiip"] = float(sample_range(cfg["stoiip_range"], cfg.get("dist_stoiip", "Uniform")))
             sc["recoverable_k"] = sc["stoiip"] * (1.0 - cfg["residual_oil_fraction"]) * 1000.0 if cfg.get("enforce_volume_cap", True) else None
         sc["initial_pressure"] = float(sample_range(cfg["initial_pressure_range"], cfg.get("dist_initial_pressure", "Uniform")))
-        if res_level:
+        if res_level and res_rows:
+            gas = ft == "Gas Field"
+            lst = []
+            for row in res_rows:
+                inpl = float(sample_range((row["inplace_min"], row["inplace_max"]), cfg.get("dist_stoiip", "Uniform")))
+                rec = None
+                if cfg.get("enforce_volume_cap", True):
+                    rec = inpl * (cfg["gas_recovery_factor"] if gas else (1.0 - cfg["residual_oil_fraction"])) * 1000.0
+                lst.append(dict(name=row["name"], inplace=inpl, rec_k=rec,
+                                plateau=float(sample_range((row["plateau_min"], row["plateau_max"]), cfg.get("dist_res_plateau", "Uniform"))),
+                                rf=float(sample_range((row["rf_min"], row["rf_max"]), cfg.get("dist_res_rf", "Uniform"))),
+                                ramp=float(row["ramp"]), plfrac=float(row["plfrac"]), b=float(row["b"]), start=float(row["start"])))
+            sc["res_list"] = lst
+            sc["stoiip"] = float(sum(r["inplace"] for r in lst))
+            sc["recoverable_k"] = (float(sum(r["rec_k"] for r in lst)) if cfg.get("enforce_volume_cap", True) else None)
+            sc["bg_inj"] = bg_inj
+        elif res_level:
             gas = ft == "Gas Field"
             sc["res_plateau"] = float(sample_range(cfg["res_plateau_gas" if gas else "res_plateau_oil"], cfg.get("dist_res_plateau", "Uniform")))
             sc["res_rf"] = float(sample_range(cfg["res_rf_gas" if gas else "res_rf_oil"], cfg.get("dist_res_rf", "Uniform")))
-            sc["res_ramp"] = float(sample_range(cfg["res_ramp"]))
-            sc["res_plfrac"] = float(sample_range(cfg["res_plfrac"]))
-            sc["res_b"] = float(sample_range(cfg["res_b"]))
+            sc["res_ramp"] = float(sample_range(cfg["res_ramp"], cfg.get("dist_res_ramp", "Uniform")))
+            sc["res_plfrac"] = float(sample_range(cfg["res_plfrac"], cfg.get("dist_res_plfrac", "Uniform")))
+            sc["res_b"] = float(sample_range(cfg["res_b"], cfg.get("dist_res_b", "Uniform")))
             sc["bg_inj"] = bg_inj
         if coupled:
-            sc["cp_evol"] = float(sample_range(cfg.get("cp_evol_range", (0.5, 0.8))))
-            sc["cp_aq"] = float(sample_range(cfg.get("cp_aq_range", (0.0, 0.2))))
+            sc["cp_evol"] = float(sample_range(cfg.get("cp_evol_range", (0.5, 0.8)), cfg.get("dist_cp_evol", "Uniform")))
+            sc["cp_aq"] = float(sample_range(cfg.get("cp_aq_range", (0.0, 0.2)), cfg.get("dist_cp_aq", "Uniform")))
         if wf_base is not None:
             sc["wf_cfg"] = resolve_wf_config(wf_base, None, sc["num_producers"], sc["num_water_injectors"])
             sc["wf_ev"] = float(sample_range(wf_base["ev_range"], cfg.get("dist_ev", "Uniform")))
@@ -880,6 +1021,9 @@ def summarize(res):
     out["gi_total"] = np.array([np.sum(r["gi"], axis=0) if len(r["gi"]) else np.zeros_like(t) for r in runs])
     out["wp_total"] = np.array([r["extras"].get("water_production", np.zeros_like(t)) for r in runs])
     out["wf_oil"] = np.array([r["extras"].get("incremental_wf_oil", np.zeros_like(t)) for r in runs])
+    if runs and runs[0]["extras"].get("res_profiles"):
+        names = list(runs[0]["extras"]["res_profiles"].keys())
+        out["res_prod"] = {n: np.array([r["extras"]["res_profiles"][n] for r in runs]) for n in names}
 
     final_incr = incr[:, -1]
     p90, p50, p10 = pct(final_incr)

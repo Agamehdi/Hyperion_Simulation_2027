@@ -23,8 +23,8 @@ HOVER_BG = "#0F172A"
 DARK = True
 PROFILE_CLASSIC = True      # Mehdi's realization + P-line style for production profiles
 X_YEARS = True              # x axis in years from start (False = calendar dates)
-REAL_COL = {"#34D399": "#90EE90", "#059669": "#90EE90", "#FB7185": "#FFB3B3", "#E11D48": "#FFB3B3",
-            "#38BDF8": "#ADD8E6", "#0284C7": "#ADD8E6"}
+REAL_COL = {"#34D399": "#00FF7F", "#059669": "#00FF7F", "#FB7185": "#FF5C8A", "#E11D48": "#FF5C8A",
+            "#38BDF8": "#00BFFF", "#0284C7": "#00BFFF"}   # bright realization colours (Mehdi's matplotlib reference)
 
 
 def set_theme(dark=False, classic=True, years=True):
@@ -40,7 +40,7 @@ def set_theme(dark=False, classic=True, years=True):
         EDGE, HOVER_BG = "#0F172A", "#0F172A"
     else:
         TEXT, MUTED, GRID, AXIS = "#0F172A", "#64748B", "rgba(15,23,42,0.09)", "rgba(15,23,42,0.55)"
-        P90C, P50C, P10C = "#DC2626", "#111111", "#7E22CE"
+        P90C, P50C, P10C = "#FF0000", "#000000", "#800080"
         OIL, GAS, WATER, GINJ, CASH, ACCENT = "#059669", "#E11D48", "#0284C7", "#D97706", "#CA8A04", "#0891B2"
         SERIES = ["#0891B2", "#059669", "#7C3AED", "#D97706", "#E11D48", "#0284C7", "#DB2777", "#65A30D", "#CA8A04", "#475569"]
         EDGE, HOVER_BG = "#FFFFFF", "#FFFFFF"
@@ -99,9 +99,9 @@ def classic_fan(t, data, start, color, title, unit, subtitle=None, height=420, a
         ry.extend(list(data[k]) + [None])
     rc = REAL_COL.get(color.upper() if color.startswith("#") else color, None) or rgba(color, 0.35)
     q = quantity or (title.split("(")[0].strip())
-    fig.add_trace(go.Scatter(x=rx, y=ry, mode="lines", line=dict(color=rc, width=0.8), opacity=0.55 if not DARK else 0.35,
-                             name="All realizations", hoverinfo="skip"))
-    u_ = f" ({unit})" if unit else ""
+    fig.add_trace(go.Scatter(x=rx, y=ry, mode="lines", line=dict(color=rc, width=0.9), opacity=0.5 if not DARK else 0.35,
+                             name="All realizations", hoverinfo="skip", showlegend=False))
+    u_ = f" ({unit})" if unit and not annotate_end else ""
     for arr, c, lab in ((p90, P90C, "P90"), (p50, P50C, "P50"), (p10, P10C, "P10")):
         fig.add_trace(go.Scatter(x=x, y=arr, mode="lines", line=dict(color=c, width=2.6), name=f"{lab} {q}{u_}",
                                  hovertemplate=f"{lab} %{{y:,.2f}}<extra></extra>"))
@@ -115,8 +115,8 @@ def classic_fan(t, data, start, color, title, unit, subtitle=None, height=420, a
                                bordercolor=c, borderwidth=1.2, borderpad=4)
     if annotate_end:
         for arr, c, lab in ((p90, P90C, "P90"), (p50, P50C, "P50"), (p10, P10C, "P10")):
-            fig.add_annotation(x=x[-1], y=arr[-1], text=f"{lab}: {arr[-1]:,.1f}", showarrow=False, xanchor="right", xshift=-4,
-                               yshift=12, font=dict(color=c, size=11), bgcolor=box_bg, bordercolor=c, borderwidth=1.2, borderpad=3)
+            fig.add_annotation(x=x[-1], y=arr[-1], text=f"{arr[-1]:,.2f}", showarrow=False, xanchor="left", xshift=6,
+                               font=dict(color=c, size=13), bgcolor=box_bg, bordercolor=c, borderwidth=1.4, borderpad=4)
     if hline is not None:
         val, lab, col = hline
         fig.add_hline(y=val, line=dict(color=col, dash="dash", width=1.4), annotation_text=lab,
@@ -138,7 +138,11 @@ def classic_fan(t, data, start, color, title, unit, subtitle=None, height=420, a
     fig.update_yaxes(showgrid=True, gridcolor=gc, zeroline=False, showline=True, linecolor=frame, mirror=True, ticks="outside",
                      title=f"{q} ({unit})" if unit else q, title_font=dict(color=TEXT), rangemode="tozero" if np.nanmin(data) >= 0 else "normal")
     if X_YEARS:
-        fig.update_xaxes(range=[0, float(np.max(t))], dtick=1 if np.max(t) <= 15 else None)
+        tm = float(np.max(t))
+        fig.update_xaxes(range=[-0.04 * tm, tm * (1.14 if annotate_end else 1.0)] if annotate_end else [0, tm],
+                         dtick=1 if tm <= 15 else None)
+    elif annotate_end:
+        fig.update_layout(margin=dict(r=90))
     return fig
 
 

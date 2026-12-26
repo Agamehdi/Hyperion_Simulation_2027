@@ -145,3 +145,73 @@ def forward_gas(G_bcf, Gp_bcf, pi, lk, aq=0.0):
     pz_tab = lk.p / lk.tab["z"]
     order = np.argsort(pz_tab)
     return np.interp(pz, pz_tab[order], lk.p[order])
+
+
+# ----------------------------------------------------------------------------- history matching
+def _grid_refine(best, lo, hi, n):
+    step = (hi - lo) / max(n - 1, 1)
+    return max(lo, best - step), min(hi, best + step)
+
+
+def match_oil(hist, lk, pi, rp, m=0.0, cf=4e-6, cw=3e-6, n_bounds=(10.0, 5000.0), fit_aq=True, fit_m=False,
+              aq_max=0.9, m_max=2.0):
+    """Fit STOIIP N (and optionally aquifer support share and gas-cap ratio m) so the forward material balance
+    reproduces the measured pressures. Brute-force vectorised grid + two refinements (no scipy needed)."""
+    p_obs = hist["Pressure"].to_numpy(float)
+    np_ = hist["Np"].to_numpy(float)
+    wp = _col(hist, "Wp", p_obs)
+    wi = _col(hist, "Wi", p_obs)
+    gi = _col(hist, "Gi", p_obs) * 1000.0
+    T = len(p_obs)
+    nlo, nhi = (float(x) for x in n_bounds)
+    alo, ahi = 0.0, (aq_max if fit_aq else 0.0)
+    mlo, mhi = (0.0, m_max) if fit_m else (m, m)
+    best = None
+    sizes = [(48, 16 if fit_aq else 1, 9 if fit_m else 1), (24, 9 if fit_aq else 1, 7 if fit_m else 1),
+             (24, 9 if fit_aq else 1, 7 if fit_m else 1)]
+    for it, (nn, na, nm) in enumerate(sizes):
+        Ns = np.geomspace(max(nlo, 1e-3), max(nhi, nlo * 1.0001), nn) if it == 0 else np.linspace(nlo, nhi, nn)
+        As = np.linspace(alo, ahi, na)
+        Ms = np.linspace(mlo, mhi, nm)
+        NN, AA, MM = (g.ravel() for g in np.meshgrid(Ns, As, Ms, indexing="ij"))
+        S = len(NN)
+        err = np.zeros(S)
+        # m enters forward_oil as a scalar -> loop over the (few) m values
+        P_all = np.zeros((S, T))
+        for mv in np.unique(MM):
+            sel = MM == mv
+            k = int(sel.sum())
+            out = forward_oil(NN[sel], np.tile(np_, (k, 1)), np.tile(wp, (k, 1)), np.tile(wi, (k, 1)), np.tile(gi, (k, 1)),
+                              np.full(k, pi), lk, rp, aq=AA[sel], m=float(mv), cf=cf, cw=cw, iters=30)
+            P_all[sel] = out["pressure"]
+        err = np.sqrt(np.mean((P_all - p_obs[None, :]) ** 2, axis=1))
+        j = int(np.argmin(err))
+        best = dict(N=float(NN[j]), aq=float(AA[j]), m=float(MM[j]), rmse=float(err[j]), p_fit=P_all[j].copy())
+        nlo, nhi = _grid_refine(best["N"], Ns.min(), Ns.max(), nn) if it == 0 else _grid_refine(best["N"], nlo, nhi, nn)
+        if fit_aq:
+            alo, ahi = _grid_refine(best["aq"], alo, ahi, na)
+        if fit_m:
+            mlo, mhi = _grid_refine(best["m"], mlo, mhi, nm)
+    best["p_obs"] = p_obs
+    return best
+
+
+def match_gas(hist, lk, pi, g_bounds=(10.0, 50000.0), fit_aq=True, aq_max=0.9):
+    p_obs = hist["Pressure"].to_numpy(float)
+    gp = hist["Gp"].to_numpy(float)
+    glo, ghi = (float(x) for x in g_bounds)
+    alo, ahi = 0.0, (aq_max if fit_aq else 0.0)
+    best = None
+    for it, (ng, na) in enumerate([(80, 19 if fit_aq else 1), (40, 11 if fit_aq else 1), (40, 11 if fit_aq else 1)]):
+        Gs = np.geomspace(glo, ghi, ng) if it == 0 else np.linspace(glo, ghi, ng)
+        As = np.linspace(alo, ahi, na)
+        GG, AA = (g.ravel() for g in np.meshgrid(Gs, As, indexing="ij"))
+        P = forward_gas(GG, np.tile(gp, (len(GG), 1)), np.full(len(GG), pi), lk, AA)
+        err = np.sqrt(np.mean((P - p_obs[None, :]) ** 2, axis=1))
+        j = int(np.argmin(err))
+        best = dict(N=float(GG[j]), aq=float(AA[j]), m=0.0, rmse=float(err[j]), p_fit=P[j].copy())
+        glo, ghi = _grid_refine(best["N"], Gs.min(), Gs.max(), ng)
+        if fit_aq:
+            alo, ahi = _grid_refine(best["aq"], alo, ahi, na)
+    best["p_obs"] = p_obs
+    return best
